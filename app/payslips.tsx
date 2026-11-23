@@ -8,6 +8,7 @@ import { useAuth } from "../src/auth/AuthContext";
 import { markPayslipSeen } from "../src/lib/payslip-alert";
 import { Directory } from "expo-file-system";
 import * as SecureStore from "expo-secure-store";
+import { DownloadManager, downloadToDownloads } from "../modules/download-manager";
 
 /** Remembers the folder the employee last saved a payslip to. */
 const LAST_DIR_KEY = "attendly.payslips.saveDir";
@@ -78,18 +79,45 @@ export default function PayslipsScreen() {
   // ── Download PDF ──
   const [downloading, setDownloading] = useState(false);
   const [savedNote, setSavedNote] = useState<string | null>(null);
-  useEffect(() => setSavedNote(null), [month]);
+  const [savedId, setSavedId] = useState<number | null>(null);
+  useEffect(() => { setSavedNote(null); setSavedId(null); }, [month]);
 
   /**
-   * Fetch the PDF from the server, then let the employee pick where to save it
-   * (Android's own folder picker, e.g. Downloads). The last folder is remembered
-   * so the picker opens there next time.
+   * Save the PDF straight into the phone's Downloads folder with Android's
+   * DownloadManager: no folder picker, and the system "Download complete"
+   * notification opens it. Builds without that module fall back to the picker.
    */
   async function downloadPdf() {
     if (!slip || downloading) return;
     setError(null);
     setSavedNote(null);
+    setSavedId(null);
     setDownloading(true);
+    if (DownloadManager) {
+      const fileName = pdfFileName(slip);
+      try {
+        const { url, headers } = api.payslipPdfRequest(slip.month);
+        const id = await downloadToDownloads({
+          url,
+          headers,
+          fileName,
+          title: `Payslip – ${slip.monthLabel}`,
+          mimeType: "application/pdf",
+        });
+        setSavedId(id);
+        setSavedNote(`Saved to Downloads as ${fileName}.`);
+      } catch (e) {
+        const status = (e as { httpStatus?: number }).httpStatus;
+        setError(
+          status === 404 ? "PDF download isn't available on the server yet."
+            : status === 401 || status === 403 ? "Your session has expired. Sign in again to download."
+            : "Couldn't download the PDF. Check your connection and try again.",
+        );
+      } finally {
+        setDownloading(false);
+      }
+      return;
+    }
     try {
       const bytes = await api.payslipPdf(slip.month);
       let dir: Directory;
@@ -171,6 +199,17 @@ export default function PayslipsScreen() {
               )}
             </Pressable>
             {savedNote ? <Notice tone="ok">{savedNote}</Notice> : null}
+            {savedId != null && DownloadManager ? (
+              <Pressable
+                onPress={() => DownloadManager!.open(savedId).then((ok) => { if (!ok) setError("No app on this phone can open PDFs. Open it from Downloads instead."); })}
+                accessibilityRole="button"
+                accessibilityLabel="Open the downloaded payslip"
+                style={({ pressed }) => [styles.openBtn, pressed && { opacity: 0.7 }]}
+              >
+                <Ionicons name="open-outline" size={s(16)} color={colors.brand} />
+                <Text style={styles.openText}>Open PDF</Text>
+              </Pressable>
+            ) : null}
             <PayslipView slip={slip} />
           </>
         ) : null}
@@ -263,6 +302,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.lg,
   },
   downloadText: { ...type.heading, color: colors.white, fontWeight: "700" },
+  openBtn: { flexDirection: "row", alignItems: "center", alignSelf: "flex-start", gap: spacing.xs, paddingVertical: spacing.xs },
+  openText: { ...type.body, color: colors.brand, fontWeight: "700" },
   monthChip: {
     paddingHorizontal: spacing.lg, paddingVertical: s(9), borderRadius: radius.pill,
     backgroundColor: colors.card, borderWidth: 1, borderColor: colors.rule,

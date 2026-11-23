@@ -291,6 +291,12 @@ export const api = {
     return new Uint8Array(await res.arrayBuffer());
   },
 
+  /** URL + auth headers for downloading the month's PDF with Android's DownloadManager. */
+  payslipPdfRequest: (month: string) => ({
+    url: `${API_BASE_URL}/api/payslips/pdf?month=${encodeURIComponent(month)}`,
+    headers: headers(),
+  }),
+
   timesheet: (month?: string): Promise<Timesheet> =>
     getJson(`/api/attendance/timesheet${month ? `?month=${encodeURIComponent(month)}` : ""}`),
 
