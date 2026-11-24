@@ -69,3 +69,39 @@ credentials/
 # scratch backups
 *.bak
 *.bak.*
+
+# ── Secrets and signing (anywhere in the repo) ──
+# Keystores: the Play upload key must never be committed. The debug keystore is
+# the public Android default, so it stays tracked.
+*.keystore
+!android/app/debug.keystore
+**/keystore.properties
+upload_certificate.pem
+*.der
+*.crt
+# Env files, service-account keys, local secrets
+.env
+.env.*
+!.env.example
+*.secret
+secrets/
+service-account*.json
+*-service-account.json
+play-store-key*.json
+# Claude Code local settings (may hold personal permissions)
+.claude/settings.local.json
+
+# ── Build output ──
+# Local Expo modules build into their own android/build and .cxx folders
+modules/*/android/build/
+modules/*/android/.cxx/
+modules/*/android/.gradle/
+# Release outputs and Gradle/IDE leftovers
+android/app/release/
+*.hprof
+*.log
+.idea/
+*.iml
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
