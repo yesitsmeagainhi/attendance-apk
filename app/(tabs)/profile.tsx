@@ -70,11 +70,8 @@ export default function ProfileScreen() {
   );
 
   async function pickFromGallery() {
-    const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (status !== "granted") {
-      Alert.alert("Permission required", "Allow access to your photos in Settings.");
-      return;
-    }
+    // Android's system photo picker: the user chooses one photo, so no media
+    // permission is needed (Google Play doesn't allow READ_MEDIA_IMAGES for this)
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: "images",
       allowsEditing: true,
