@@ -27,9 +27,23 @@ export class PunchPrepError extends Error {
  * The punch endpoint rejects any request without coordinates, so this is not
  * optional. A cold fix can take 10-20s, which is why callers start this in
  * parallel with opening the camera rather than after the shutter.
+ *
+ * Permission is requested only when it is actually missing. Android can open
+ * its (invisible) permission screen even for a permission already granted; that
+ * pauses the app, which closes the camera and fails any photo being taken.
+ *
+ * `silent` is for background refreshes: never show a prompt or system popup.
  */
-export async function acquireLocation(): Promise<{ latitude: number; longitude: number }> {
-  const { status, canAskAgain } = await Location.requestForegroundPermissionsAsync();
+export async function acquireLocation(
+  { silent = false }: { silent?: boolean } = {},
+): Promise<{ latitude: number; longitude: number }> {
+  let permission = await Location.getForegroundPermissionsAsync();
+  // "coarse" = only approximate location allowed: ask for precise, as before
+  const needsPrompt = permission.status !== "granted" || permission.android?.accuracy === "coarse";
+  if (needsPrompt && !silent) {
+    permission = await Location.requestForegroundPermissionsAsync();
+  }
+  const { status, canAskAgain } = permission;
   if (status !== "granted") {
     throw new PunchPrepError(
       "Location permission is required to punch. Allow it for ASM Vikas.",
@@ -44,7 +58,10 @@ export async function acquireLocation(): Promise<{ latitude: number; longitude: 
   }
 
   const fix = await withTimeout(
-    Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }),
+    Location.getCurrentPositionAsync({
+      accuracy: Location.Accuracy.High,
+      mayShowUserSettingsDialog: !silent,
+    }),
     LOCATION_TIMEOUT_MS,
     "Couldn't get a GPS fix. Move somewhere with a clearer view of the sky and try again.",
     "timeout",

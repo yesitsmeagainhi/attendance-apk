@@ -520,6 +520,8 @@ const MIN_FACE_RATIO = 0.28;
 const FACE_LOST_MS = 600;
 /** If the detector never reports within this time, stop blocking the shutter. */
 const DETECTOR_TIMEOUT_MS = 5000;
+/** After a failed capture, how long to wait for the camera before the one retry. */
+const CAPTURE_RETRY_WAIT_MS = 3000;
 /** Stable module-level constant: an inline object would recreate the photo
  *  output on every render and reconfigure (and close) the camera. */
 const PHOTO_RESOLUTION = CommonResolutions.FHD_4_3;
@@ -587,6 +589,12 @@ export default function PunchScreen() {
     if (cameraReadyRef.current) return;
     cameraReadyRef.current = true;
     setCameraReady(true);
+  }, []);
+  // The camera closed (app paused, or another app took it): block the shutter
+  // until it is running again, or the capture fails with "camera is closed".
+  const markCameraStopped = useCallback(() => {
+    cameraReadyRef.current = false;
+    setCameraReady(false);
   }, []);
   useEffect(() => {
     cameraReadyRef.current = cameraReady; // keep in sync when it's reset to false
@@ -725,7 +733,8 @@ export default function PunchScreen() {
     if (phase === "done") return;
     const id = setInterval(async () => {
       try {
-        const fix = await acquireLocation();
+        // silent: a prompt here would pause the app and close the camera
+        const fix = await acquireLocation({ silent: true });
         setLoc({ kind: "ready", ...fix });
       } catch {
         // keep previous location if refresh fails silently
@@ -762,6 +771,20 @@ export default function PunchScreen() {
   // A face must be in the oval, unless the detector isn't working on this phone
   const faceBlocked = faceState !== "ok" && faceState !== "off";
 
+  /** Take the photo; if the camera was interrupted, wait for it and try once more. */
+  async function takePhoto() {
+    try {
+      return await photoOutput.capturePhotoToFile({}, {});
+    } catch (e) {
+      console.warn("[punch] capture failed, retrying once:", e);
+      const giveUpAt = Date.now() + CAPTURE_RETRY_WAIT_MS;
+      do {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      } while (!cameraReadyRef.current && Date.now() < giveUpAt);
+      return photoOutput.capturePhotoToFile({}, {});
+    }
+  }
+
   async function onCapture() {
     if (busy || !cameraReady || faceBlocked) return;
     setError(null);
@@ -769,10 +792,16 @@ export default function PunchScreen() {
     capturingRef.current = true; // no face re-renders mid-capture
     try {
       // filePath is a bare filesystem path; the image manipulator wants a file:// URI
-      const file = await photoOutput.capturePhotoToFile({}, {});
-      // Already mirrored by Vision Camera (mirrorMode 'auto' on the front camera)
-      const compressed = await compressPhoto(`file://${file.filePath}`, { mirror: false });
-      setPhotoUri(compressed);
+      const original = `file://${(await takePhoto()).filePath}`;
+      let uri = original;
+      try {
+        // Already mirrored by Vision Camera (mirrorMode 'auto' on the front camera)
+        uri = await compressPhoto(original, { mirror: false });
+      } catch (e) {
+        // e.g. a phone low on memory: the photo itself is fine, so use it as is
+        console.warn("[punch] compress failed, using the original photo:", e);
+      }
+      setPhotoUri(uri);
       setPhase("review");
     } catch (e) {
       console.warn("[punch] capture failed:", e);
@@ -871,8 +900,9 @@ export default function PunchScreen() {
           // Readiness from the session too: on some phones the preview view's
           // own start event never reaches JS, which left the shutter disabled.
           onStarted={markCameraReady}
+          onStopped={markCameraStopped}
           onPreviewStarted={markCameraReady}
-          onPreviewStopped={() => setCameraReady(false)}
+          onPreviewStopped={markCameraStopped}
           onError={(e) => {
             console.warn("[punch] camera error:", e);
             setCameraError("The camera stopped. Close this screen and try again.");
