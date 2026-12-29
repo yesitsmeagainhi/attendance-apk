@@ -475,7 +475,8 @@ import {
 import { createFaceDetectorOutput, type Face } from "react-native-vision-camera-face-detector";
 import { Ionicons } from "@expo/vector-icons";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { api, ApiError, Branch } from "../src/api/client";
+import { api, ApiError, Branch, newPunchId } from "../src/api/client";
+import { useAuth } from "../src/auth/AuthContext";
 import { acquireLocation, compressPhoto, LocationProblem, openAppSettings, PunchPrepError, turnOnLocation } from "../src/lib/punch";
 import { Button, Notice } from "../src/components/ui";
 import { colors, radius, spacing, type } from "../src/theme";
@@ -681,6 +682,18 @@ export default function PunchScreen() {
   const [photoUri, setPhotoUri] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Shown while a punch is being sent again after a connection problem
+  const [retryNote, setRetryNote] = useState<string | null>(null);
+  // This phone was signed out (e.g. signed in on another phone)
+  const [signedOut, setSignedOut] = useState(false);
+  const { signOut } = useAuth();
+  // One id for this screen's punch, however many times it is sent
+  const [punchId] = useState(newPunchId);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const [geoAlert, setGeoAlert] = useState<ApiError["geoAlert"]>(null);
   const [branches, setBranches] = useState<Branch[]>([]);
   const [geoCheck, setGeoCheck] = useState<GeoCheck>(null);
@@ -824,17 +837,28 @@ export default function PunchScreen() {
         latitude: loc.latitude,
         longitude: loc.longitude,
         sessionNumber: sessionNum ?? 0,
+        punchId,
+      }, (attempt, total) => {
+        if (mountedRef.current) setRetryNote(`Weak connection. Trying again (${attempt} of ${total})…`);
+        return mountedRef.current; // screen closed: stop trying
       });
+      if (!mountedRef.current) return; // closed meanwhile: router.back() would close the wrong screen
       setPhase("done");
       setTimeout(() => router.back(), 1100);
     } catch (e) {
-      if (e instanceof ApiError) {
+      if (e instanceof ApiError && e.status === 401) {
+        setSignedOut(true);
+        setError("Your punch was not saved because you are signed out on this phone. Sign in again, then punch.");
+      } else if (e instanceof ApiError && e.retryable) {
+        setError("We couldn't confirm your punch. Check your internet and tap Submit again. It won't be recorded twice.");
+      } else if (e instanceof ApiError) {
         setError(e.message);
         setGeoAlert(e.geoAlert ?? null);
       } else {
         setError("Couldn't record your punch. Try again.");
       }
     } finally {
+      setRetryNote(null);
       setBusy(false);
     }
   }
@@ -916,6 +940,7 @@ export default function PunchScreen() {
         <View style={styles.topBar}>
           <Pressable
             onPress={() => (phase === "review" ? onRetake() : router.back())}
+            disabled={phase === "review" && busy}
             hitSlop={12}
             accessibilityRole="button"
             accessibilityLabel={phase === "review" ? "Back to camera" : "Close"}
@@ -1023,6 +1048,14 @@ export default function PunchScreen() {
               </Notice>
             </View>
           ) : null}
+
+          {signedOut ? (
+            <View style={styles.wide}>
+              <Button label="Sign in again" onPress={signOut} />
+            </View>
+          ) : null}
+
+          {retryNote ? <Text style={styles.hint} accessibilityLiveRegion="polite">{retryNote}</Text> : null}
 
           {phase === "capture" ? (
             <Pressable

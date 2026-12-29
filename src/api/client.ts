@@ -1,5 +1,5 @@
 import { File } from "expo-file-system";
-import { API_BASE_URL } from "../config";
+import { API_BASE_URL, PUNCH_RETRY_PAUSE_MS, PUNCH_TRY_TIMEOUTS_MS } from "../config";
 
 /**
  * Thin client over the existing Attendly API.
@@ -15,11 +15,15 @@ export class ApiError extends Error {
   /** Present on 403 geo-fence rejections from POST /api/attendance. */
   geoAlert?: { branchName: string; distance: number; allowedRadius: number } | null;
 
-  constructor(message: string, status: number, geoAlert?: ApiError["geoAlert"]) {
+  /** The connection or server failed, rather than refusing the request: sending it again may work. */
+  retryable: boolean;
+
+  constructor(message: string, status: number, geoAlert?: ApiError["geoAlert"], retryable = status === 0) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.geoAlert = geoAlert;
+    this.retryable = retryable;
   }
 }
 
@@ -45,6 +49,8 @@ async function parse(res: Response) {
     throw new ApiError(
       res.ok ? "The server returned an unreadable response." : `Server error (${res.status}).`,
       res.status,
+      null,
+      res.ok || res.status >= 500,
     );
   }
   if (!res.ok) {
@@ -52,6 +58,7 @@ async function parse(res: Response) {
       body?.error ?? `Request failed (${res.status}).`,
       res.status,
       body?.geoAlert ?? null,
+      body?.retry === true,
     );
   }
   return body;
@@ -110,6 +117,25 @@ async function multipart(
   body.set(fileBytes, headBytes.length);
   body.set(tailBytes, headBytes.length + fileBytes.length);
   return { body, contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+/** Like request(), but gives up after `timeoutMs`, counting the time to read the reply. */
+async function requestWithTimeout(path: string, init: RequestInit, timeoutMs: number) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await request(path, { ...init, signal: controller.signal });
+  } catch (e) {
+    // The connection can also drop while the reply is being read
+    throw e instanceof ApiError ? e : new ApiError("The connection was lost.", 0);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Id for one punch (UUID format), sent with every try so the server records it only once. */
+export function newPunchId(): string {
+  return "xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx".replace(/x/g, () => Math.floor(Math.random() * 16).toString(16));
 }
 
 /** One-shot launch prefetch of /api/attendance/status (see api.prefetchStatus). */
@@ -201,6 +227,10 @@ export const api = {
   /**
    * The punch endpoint takes multipart form data, not JSON, and rejects a photo
    * over 5 MB or missing coordinates. Callers must compress first.
+   *
+   * Connection and server failures are retried; refusals (outside the office
+   * area, already punched in, …) are not. `onRetry` gets the number of the try
+   * about to start; return false from it to stop.
    */
   punch: async (args: {
     photoUri: string;
@@ -208,21 +238,32 @@ export const api = {
     latitude: number;
     longitude: number;
     sessionNumber: number;
-  }) => {
+    punchId: string;
+  }, onRetry?: (attempt: number, total: number) => boolean) => {
     const { body, contentType } = await multipart(
       {
         punchType: args.punchType,
         latitude: String(args.latitude),
         longitude: String(args.longitude),
         sessionNumber: String(args.sessionNumber),
+        punchId: args.punchId,
       },
       { field: "photo", filename: "selfie.jpg", uri: args.photoUri },
     );
-    return request("/api/attendance", {
-      method: "POST",
-      headers: headers({ "Content-Type": contentType }),
-      body,
-    });
+    const total = PUNCH_TRY_TIMEOUTS_MS.length;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await requestWithTimeout("/api/attendance", {
+          method: "POST",
+          headers: headers({ "Content-Type": contentType }),
+          body,
+        }, PUNCH_TRY_TIMEOUTS_MS[attempt - 1]);
+      } catch (e) {
+        if (!(e instanceof ApiError) || !e.retryable || attempt >= total) throw e;
+        if (onRetry?.(attempt + 1, total) === false) throw e;
+        await new Promise((resolve) => setTimeout(resolve, PUNCH_RETRY_PAUSE_MS * 2 ** (attempt - 1)));
+      }
+    }
   },
 
   // ------------------------------------------------------------ requests
